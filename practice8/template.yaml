@@ -1,0 +1,313 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CAD Practice 8 - Observability for a small orders API.
+  REST API -> Lambda -> DynamoDB, with an EMF custom metric, JSON logs,
+  a saved Logs Insights query, a 5xx-rate alarm to SNS, a dashboard,
+  X-Ray active tracing. (The cost budget is created by deploy.sh with the
+  Budgets CLI, because AWS::Budgets::Budget is not available in eu-north-1.)
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: E-mail that receives alarm notifications
+
+Resources:
+  # ---------- Data ----------
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: cad-p8-orders
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+      Tags:
+        - { Key: Project, Value: cad-practice8 }
+
+  # ---------- Logs: own the log group so retention is set (not "Never expire") ----------
+  OrdersLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/cad-p8-orders
+      RetentionInDays: 14
+
+  # ---------- IAM: least privilege ----------
+  OrdersFnRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: cad-p8-orders-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AWSXrayWriteOnlyAccess
+      Policies:
+        - PolicyName: orders-table-write
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt OrdersTable.Arn
+
+  # ---------- Compute ----------
+  OrdersFn:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: cad-p8-orders
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 10
+      Role: !GetAtt OrdersFnRole.Arn
+      TracingConfig:
+        Mode: Active
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref OrdersLogGroup
+      Environment:
+        Variables:
+          TABLE: !Ref OrdersTable
+          STAGE: prod
+      Tags:
+        - { Key: Project, Value: cad-practice8 }
+      Code:
+        ZipFile: |
+          import json, os, time, uuid, logging
+          import boto3
+
+          log = logging.getLogger()
+          table = boto3.resource("dynamodb").Table(os.environ["TABLE"])
+          STAGE = os.environ.get("STAGE", "prod")
+          ROUTE = "/orders"
+
+          def metric(name, cid):
+              # Embedded Metric Format: this log line becomes a CloudWatch metric.
+              # Only Stage and Route are dimensions; correlationId stays as context.
+              log.info("metric", extra={
+                  "_aws": {"Timestamp": int(time.time() * 1000),
+                           "CloudWatchMetrics": [{
+                               "Namespace": "CourseProject/Orders",
+                               "Dimensions": [["Stage", "Route"]],
+                               "Metrics": [{"Name": name, "Unit": "Count"}]}]},
+                  "Stage": STAGE, "Route": ROUTE, name: 1, "correlationId": cid})
+
+          def reply(code, body, cid):
+              return {"statusCode": code,
+                      "headers": {"Content-Type": "application/json",
+                                  "X-Correlation-Id": cid},
+                      "body": json.dumps(body)}
+
+          def handler(event, context):
+              t0 = time.time()
+              headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+              cid = headers.get("x-correlation-id") or str(uuid.uuid4())
+              ms = lambda: int((time.time() - t0) * 1000)
+              try:
+                  body = json.loads(event.get("body") or "{}")
+              except ValueError:
+                  body = None
+              if not isinstance(body, dict) or not body.get("item"):
+                  log.warning("order_rejected", extra={"correlationId": cid, "route": ROUTE,
+                              "failureType": "ValidationError", "durationMs": ms()})
+                  return reply(400, {"error": "field 'item' is required", "correlationId": cid}, cid)
+              try:
+                  if body.get("simulate") == "error":
+                      raise RuntimeError("simulated downstream failure")
+                  oid = "o-" + uuid.uuid4().hex[:6]
+                  table.put_item(Item={"orderId": oid, "item": str(body["item"]),
+                                       "qty": int(body.get("qty", 1)), "correlationId": cid})
+                  metric("OrdersPlaced", cid)
+                  log.info("order_placed", extra={"correlationId": cid, "orderId": oid,
+                           "route": ROUTE, "durationMs": ms()})
+                  return reply(201, {"orderId": oid, "correlationId": cid}, cid)
+              except Exception as e:
+                  metric("OrdersFailed", cid)
+                  log.error("order_failed", extra={"correlationId": cid, "route": ROUTE,
+                            "failureType": type(e).__name__, "durationMs": ms()})
+                  return reply(500, {"error": "order failed", "correlationId": cid}, cid)
+
+  # ---------- API: REST API (HTTP APIs do not support X-Ray) ----------
+  OrdersApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: cad-p8-api
+      EndpointConfiguration:
+        Types: [REGIONAL]
+
+  OrdersResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ParentId: !GetAtt OrdersApi.RootResourceId
+      PathPart: orders
+
+  OrdersPost:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ResourceId: !Ref OrdersResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${OrdersFn.Arn}/invocations
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: OrdersPost
+    Properties:
+      RestApiId: !Ref OrdersApi
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref OrdersApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: prod
+      TracingEnabled: true
+
+  ApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref OrdersFn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${OrdersApi}/*/POST/orders
+
+  # ---------- Alerting ----------
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: cad-p8-alerts
+
+  AlertsEmail:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # Symptom alarm: 5xx RATE (not count) on the API, via metric math.
+  Api5xxRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: cad-p8-api-5xx-rate
+      AlarmDescription: >
+        More than 5% of POST /orders requests return 5xx in 2 of 3 minutes.
+        Action: open the dashboard, run the saved query "cad-p8 errors by type",
+        then look up the correlationId of a failed request.
+      Metrics:
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: 5XXError
+              Dimensions:
+                - { Name: ApiName, Value: cad-p8-api }
+                - { Name: Stage, Value: prod }
+            Period: 60
+            Stat: Sum
+        - Id: requests
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: Count
+              Dimensions:
+                - { Name: ApiName, Value: cad-p8-api }
+                - { Name: Stage, Value: prod }
+            Period: 60
+            Stat: Sum
+        - Id: rate
+          Label: 5xx rate (%)
+          Expression: IF(requests > 0, 100 * errors / requests, 0)
+          ReturnData: true
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 5
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  # ---------- Saved Logs Insights query ----------
+  ErrorsByTypeQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: cad-p8 errors by type
+      LogGroupNames: [!Ref OrdersLogGroup]
+      QueryString: |
+        fields @timestamp, failureType, route
+        | filter level in ["ERROR", "WARN", "WARNING"]
+        | stats count(*) as n by level, failureType, route
+        | sort n desc
+        | limit 20
+
+  # ---------- Dashboard: four golden signals + alarm status ----------
+  OrdersDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: cad-p8-orders
+      DashboardBody: !Sub
+        - |
+          {
+            "start": "-PT3H",
+            "widgets": [
+              {"type": "alarm", "x": 0, "y": 0, "width": 24, "height": 2,
+               "properties": {"title": "Alarm status", "alarms": ["${AlarmArn}"]}},
+              {"type": "metric", "x": 0, "y": 2, "width": 12, "height": 6,
+               "properties": {"title": "Traffic - requests per minute", "region": "${AWS::Region}",
+                 "view": "timeSeries", "stat": "Sum", "period": 60,
+                 "metrics": [
+                   ["AWS/ApiGateway", "Count", "ApiName", "cad-p8-api", "Stage", "prod", {"label": "API requests"}],
+                   ["AWS/Lambda", "Invocations", "FunctionName", "${OrdersFn}", {"label": "Lambda invocations"}],
+                   ["CourseProject/Orders", "OrdersPlaced", "Stage", "prod", "Route", "/orders", {"label": "Orders placed (custom)"}]
+                 ]}},
+              {"type": "metric", "x": 12, "y": 2, "width": 12, "height": 6,
+               "properties": {"title": "Errors - 5xx, 4xx and handled failures", "region": "${AWS::Region}",
+                 "view": "timeSeries", "stat": "Sum", "period": 60,
+                 "metrics": [
+                   ["AWS/ApiGateway", "5XXError", "ApiName", "cad-p8-api", "Stage", "prod", {"label": "API 5xx"}],
+                   ["AWS/ApiGateway", "4XXError", "ApiName", "cad-p8-api", "Stage", "prod", {"label": "API 4xx"}],
+                   ["CourseProject/Orders", "OrdersFailed", "Stage", "prod", "Route", "/orders", {"label": "Orders failed (custom)"}],
+                   ["AWS/Lambda", "Errors", "FunctionName", "${OrdersFn}", {"label": "Lambda Errors (thrown only)"}]
+                 ]}},
+              {"type": "metric", "x": 0, "y": 8, "width": 12, "height": 6,
+               "properties": {"title": "Latency - API p50 / p95 / p99 (ms)", "region": "${AWS::Region}",
+                 "view": "timeSeries", "period": 60,
+                 "metrics": [
+                   ["AWS/ApiGateway", "Latency", "ApiName", "cad-p8-api", "Stage", "prod", {"stat": "p50", "label": "p50"}],
+                   ["...", {"stat": "p95", "label": "p95"}],
+                   ["...", {"stat": "p99", "label": "p99"}]
+                 ]}},
+              {"type": "metric", "x": 12, "y": 8, "width": 12, "height": 6,
+               "properties": {"title": "Saturation - Lambda concurrency and throttles", "region": "${AWS::Region}",
+                 "view": "timeSeries", "period": 60,
+                 "metrics": [
+                   ["AWS/Lambda", "ConcurrentExecutions", "FunctionName", "${OrdersFn}", {"stat": "Maximum", "label": "Concurrent executions (max)"}],
+                   ["AWS/Lambda", "Throttles", "FunctionName", "${OrdersFn}", {"stat": "Sum", "label": "Throttles"}],
+                   ["AWS/DynamoDB", "ThrottledRequests", "TableName", "${OrdersTable}", "Operation", "PutItem", {"stat": "Sum", "label": "DynamoDB throttled"}]
+                 ]}}
+            ]
+          }
+        - AlarmArn: !GetAtt Api5xxRateAlarm.Arn
+
+Outputs:
+  ApiUrl:
+    Description: POST orders here
+    Value: !Sub https://${OrdersApi}.execute-api.${AWS::Region}.amazonaws.com/prod/orders
+  DashboardUrl:
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/cad-p8-orders

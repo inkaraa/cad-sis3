@@ -1,0 +1,211 @@
+{
+    "start": "-PT3H",
+    "widgets": [
+        {
+            "type": "alarm",
+            "x": 0,
+            "y": 0,
+            "width": 24,
+            "height": 2,
+            "properties": {
+                "title": "Alarm status",
+                "alarms": [
+                    "arn:aws:cloudwatch:eu-north-1:117407498771:alarm:cad-p8-api-5xx-rate"
+                ]
+            }
+        },
+        {
+            "type": "metric",
+            "x": 0,
+            "y": 2,
+            "width": 12,
+            "height": 6,
+            "properties": {
+                "title": "Traffic - requests per minute",
+                "region": "eu-north-1",
+                "view": "timeSeries",
+                "stat": "Sum",
+                "period": 60,
+                "metrics": [
+                    [
+                        "AWS/ApiGateway",
+                        "Count",
+                        "ApiName",
+                        "cad-p8-api",
+                        "Stage",
+                        "prod",
+                        {
+                            "label": "API requests"
+                        }
+                    ],
+                    [
+                        "AWS/Lambda",
+                        "Invocations",
+                        "FunctionName",
+                        "cad-p8-orders",
+                        {
+                            "label": "Lambda invocations"
+                        }
+                    ],
+                    [
+                        "CourseProject/Orders",
+                        "OrdersPlaced",
+                        "Stage",
+                        "prod",
+                        "Route",
+                        "/orders",
+                        {
+                            "label": "Orders placed (custom)"
+                        }
+                    ]
+                ]
+            }
+        },
+        {
+            "type": "metric",
+            "x": 12,
+            "y": 2,
+            "width": 12,
+            "height": 6,
+            "properties": {
+                "title": "Errors - 5xx, 4xx and handled failures",
+                "region": "eu-north-1",
+                "view": "timeSeries",
+                "stat": "Sum",
+                "period": 60,
+                "metrics": [
+                    [
+                        "AWS/ApiGateway",
+                        "5XXError",
+                        "ApiName",
+                        "cad-p8-api",
+                        "Stage",
+                        "prod",
+                        {
+                            "label": "API 5xx"
+                        }
+                    ],
+                    [
+                        "AWS/ApiGateway",
+                        "4XXError",
+                        "ApiName",
+                        "cad-p8-api",
+                        "Stage",
+                        "prod",
+                        {
+                            "label": "API 4xx"
+                        }
+                    ],
+                    [
+                        "CourseProject/Orders",
+                        "OrdersFailed",
+                        "Stage",
+                        "prod",
+                        "Route",
+                        "/orders",
+                        {
+                            "label": "Orders failed (custom)"
+                        }
+                    ],
+                    [
+                        "AWS/Lambda",
+                        "Errors",
+                        "FunctionName",
+                        "cad-p8-orders",
+                        {
+                            "label": "Lambda Errors (thrown only)"
+                        }
+                    ]
+                ]
+            }
+        },
+        {
+            "type": "metric",
+            "x": 0,
+            "y": 8,
+            "width": 12,
+            "height": 6,
+            "properties": {
+                "title": "Latency - API p50 / p95 / p99 (ms)",
+                "region": "eu-north-1",
+                "view": "timeSeries",
+                "period": 60,
+                "metrics": [
+                    [
+                        "AWS/ApiGateway",
+                        "Latency",
+                        "ApiName",
+                        "cad-p8-api",
+                        "Stage",
+                        "prod",
+                        {
+                            "stat": "p50",
+                            "label": "p50"
+                        }
+                    ],
+                    [
+                        "...",
+                        {
+                            "stat": "p95",
+                            "label": "p95"
+                        }
+                    ],
+                    [
+                        "...",
+                        {
+                            "stat": "p99",
+                            "label": "p99"
+                        }
+                    ]
+                ]
+            }
+        },
+        {
+            "type": "metric",
+            "x": 12,
+            "y": 8,
+            "width": 12,
+            "height": 6,
+            "properties": {
+                "title": "Saturation - Lambda concurrency and throttles",
+                "region": "eu-north-1",
+                "view": "timeSeries",
+                "period": 60,
+                "metrics": [
+                    [
+                        "AWS/Lambda",
+                        "ConcurrentExecutions",
+                        "FunctionName",
+                        "cad-p8-orders",
+                        {
+                            "stat": "Maximum",
+                            "label": "Concurrent executions (max)"
+                        }
+                    ],
+                    [
+                        "AWS/Lambda",
+                        "Throttles",
+                        "FunctionName",
+                        "cad-p8-orders",
+                        {
+                            "stat": "Sum",
+                            "label": "Throttles"
+                        }
+                    ],
+                    [
+                        "AWS/DynamoDB",
+                        "ThrottledRequests",
+                        "TableName",
+                        "cad-p8-orders",
+                        "Operation",
+                        "PutItem",
+                        {
+                            "stat": "Sum",
+                            "label": "DynamoDB throttled"
+                        }
+                    ]
+                ]
+            }
+        }
+    ]
+}
