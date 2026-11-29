@@ -6,7 +6,7 @@ ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 
 echo "== Saving dashboard JSON to the repo before deleting..."
 aws cloudwatch get-dashboard --region "$REGION" --dashboard-name cad-p8-orders \
-  --query DashboardBody --output text 2>/dev/null | python3 -m json.tool > dashboard.json \
+  --query DashboardBody --output text 2>/dev/null | python3 -m json.tool > /tmp/dash.json && mv /tmp/dash.json dashboard.json \
   && echo "dashboard.json saved" || echo "(dashboard already gone)"
 
 echo "== Deleting stack cad-p8 (API, Lambda, table, log group, alarm, SNS, dashboard, query)..."
