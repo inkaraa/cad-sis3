@@ -18,7 +18,7 @@ after(() => new Promise((resolve) => server.close(resolve)));
 test('GET /health returns 200 ok (ALB health check path)', async () => {
   const res = await fetch(`${base}/health`);
   assert.equal(res.status, 200);
-  assert.equal(await res.text(), 'okk'); // FAILURE CASE: deliberately wrong
+  assert.equal(await res.text(), 'ok');
 });
 
 test('POST /orders with a non-JSON body returns 400', async () => {
