@@ -70,7 +70,12 @@ const server = http.createServer(async (req, res) => {
   res.end(`<h1>${GREETING}</h1><p>Served by container: <b>${os.hostname()}</b></p>`);
 });
 
-server.listen(PORT, '0.0.0.0', () => console.log(`listening on ${PORT}`));
+// Сервер стартует только при `node server.js`; тесты импортируют его и слушают свой порт
+if (require.main === module) {
+  server.listen(PORT, '0.0.0.0', () => console.log(`listening on ${PORT}`));
+}
+
+module.exports = { server };
 
 process.on('SIGTERM', () => {
   console.log('SIGTERM received, shutting down');

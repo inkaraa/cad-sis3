@@ -1,0 +1,177 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Practice 7 - one-time setup so GitHub Actions can deploy SIS 3 without stored AWS keys.
+  OIDC provider for GitHub, a deploy role that only the production job of one repo can assume,
+  and a CloudFormation service role that actually creates the resources.
+
+Parameters:
+  SubjectPrefix:
+    Type: String
+    Description: >
+      OIDC subject prefix of the repository. New repos (after 15 Jul 2026) use the immutable format
+      repo:OWNER@OWNER_ID/REPO@REPO_ID ; older repos use repo:OWNER/REPO
+    AllowedPattern: "^repo:[A-Za-z0-9_.@/-]+$"
+  GitHubEnvironment:
+    Type: String
+    Default: production
+    Description: GitHub Environment the deploy job runs in (the sub claim ends with :environment:<this>)
+  Env:
+    Type: String
+    Default: dev
+    AllowedPattern: "^[a-z0-9-]{2,12}$"
+    Description: Which SIS 3 environment the pipeline may deploy (stacks sis3-<Env>-base / -app)
+  CreateOidcProvider:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Set to false if the account already has the token.actions.githubusercontent.com provider
+
+Conditions:
+  MakeProvider: !Equals [!Ref CreateOidcProvider, "true"]
+
+Resources:
+  # Шаг 1 (один раз на аккаунт): AWS начинает доверять токенам, которые подписывает GitHub
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: MakeProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  # Роль, которую CloudFormation использует для создания ресурсов стека.
+  # Её может "надеть" только сервис CloudFormation, человек или GitHub - нет.
+  CfnExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "cfn-exec-sis3-${Env}"   # имя НЕ начинается с sis3-<env>-, чтобы роль не могла менять сама себя
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudformation.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # VPC, ALB, ECS, SNS, SQS, Lambda, DynamoDB, ECR, S3, логи - всё кроме IAM
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/PowerUserAccess
+      Policies:
+        - PolicyName: manage-sis3-roles-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # IAM разрешён только для ролей, чьё имя начинается с имени стека (sis3-<env>-...)
+              - Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:PassRole
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:GetRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/sis3-${Env}-*"
+
+  # Роль для GitHub Actions. Trust policy = КТО может её взять, permission policy = ЧТО ей можно.
+  GitHubDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "gha-deploy-sis3-${Env}"
+      MaxSessionDuration: 3600           # временные ключи живут максимум 1 час
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRoleWithWebIdentity
+            Principal:
+              Federated: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Condition:
+              StringEquals:
+                # токен выпущен именно для AWS STS
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                # только мой репозиторий и только job с environment: production
+                token.actions.githubusercontent.com:sub: !Sub "${SubjectPrefix}:environment:${GitHubEnvironment}"
+      Policies:
+        - PolicyName: deploy-sis3
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Управлять только стеками sis3-<env>-base и sis3-<env>-app
+              - Sid: DeployOnlyOurStacks
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateStack
+                  - cloudformation:UpdateStack
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/sis3-${Env}-base/*"
+                  - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/sis3-${Env}-app/*"
+              - Sid: ReadOnlyTemplateChecks
+                Effect: Allow
+                Action:
+                  - cloudformation:GetTemplateSummary
+                  - cloudformation:ValidateTemplate
+                Resource: "*"
+              # Передать CloudFormation-у его роль - и больше никому никакую роль
+              - Sid: PassOnlyTheCfnRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt CfnExecutionRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+              # Залогиниться в ECR (это действие не привязывается к репозиторию)
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              # Пушить образ только в репозиторий нашего base-стека
+              - Sid: PushToOurRepo
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:DescribeImages
+                  - ecr:BatchGetImage
+                Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/sis3-${Env}-base-*"
+              # Загрузить архив с кодом Lambda в бакет base-стека
+              - Sid: UploadLambdaCode
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::sis3-${Env}-base-artifactsbucket-*"
+                  - !Sub "arn:${AWS::Partition}:s3:::sis3-${Env}-base-artifactsbucket-*/*"
+              # Только чтение - чтобы в логе пайплайна показать новую ревизию task definition
+              - Sid: ReadEcsForEvidence
+                Effect: Allow
+                Action:
+                  - ecs:DescribeServices
+                  - ecs:DescribeTaskDefinition
+                Resource: "*"
+
+Outputs:
+  DeployRoleArn:
+    Description: Put into GitHub -> Settings -> Secrets and variables -> Actions -> Variables as DEPLOY_ROLE_ARN
+    Value: !GetAtt GitHubDeployRole.Arn
+  CfnRoleArn:
+    Description: Put into GitHub variables as CFN_ROLE_ARN
+    Value: !GetAtt CfnExecutionRole.Arn
+  TrustedSubject:
+    Description: The only sub claim allowed to assume the deploy role
+    Value: !Sub "${SubjectPrefix}:environment:${GitHubEnvironment}"

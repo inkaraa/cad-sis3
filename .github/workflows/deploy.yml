@@ -1,0 +1,151 @@
+name: deploy
+
+# Каждый push в main: тесты -> сборка образа с тегом = commit SHA -> деплой стека SIS 3 через CloudFormation.
+# Pull request: только тесты, без доступа к AWS.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# По умолчанию у всех job-ов минимум прав. id-token: write выдаётся только job-у deploy.
+permissions:
+  contents: read
+
+# Два деплоя одного окружения одновременно не запускаются, второй ждёт первый.
+concurrency:
+  group: deploy-sis3-dev
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-north-1
+  # ARN ролей - не секрет: без OIDC-токена от этого репо (environment production) их нельзя использовать.
+  # Роли создаёт infra/github-oidc.yaml (стек sis3-github-oidc).
+  DEPLOY_ROLE_ARN: arn:aws:iam::117407498771:role/gha-deploy-sis3-dev
+  CFN_ROLE_ARN: arn:aws:iam::117407498771:role/cfn-exec-sis3-dev
+  ENV_NAME: dev
+  BASE_STACK: sis3-dev-base
+  APP_STACK: sis3-dev-app
+
+jobs:
+  # ---------- 1. Быстрые проверки: без AWS-ключей, падают первыми ----------
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Unit tests (API)
+        working-directory: app
+        run: npm ci && npm test
+
+      - name: Syntax check (Lambda consumer)
+        run: python3 -m py_compile consumer/lambda_function.py
+
+      - name: Lint CloudFormation templates
+        run: |
+          pip install --quiet cfn-lint
+          cfn-lint -i W3002 -- infra/*.yaml
+
+  # ---------- 2. Деплой: только push в main, только после зелёных тестов ----------
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04-arm          # ARM-раннер: образ для Fargate ARM64 собирается нативно
+    environment: production            # sub в OIDC-токене = ...:environment:production
+    permissions:
+      id-token: write                  # нужно для OIDC
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show OIDC subject (debug, no secrets printed)
+        run: |
+          python3 - <<'EOF'
+          import base64, json, os, urllib.request
+          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=sts.amazonaws.com"
+          req = urllib.request.Request(url, headers={"Authorization": "bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+          token = json.load(urllib.request.urlopen(req))["value"]
+          payload = token.split(".")[1]
+          payload += "=" * (-len(payload) % 4)
+          claims = json.loads(base64.urlsafe_b64decode(payload))
+          print("sub:", claims["sub"])
+          print("aud:", claims["aud"])
+          EOF
+
+      - name: Get temporary AWS credentials via OIDC (no stored keys)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Who am I
+        run: aws sts get-caller-identity
+
+      - name: Deploy base stack (ECR repository + artifacts bucket)
+        run: |
+          aws cloudformation deploy --stack-name "$BASE_STACK" --template-file infra/base.yaml \
+            --parameter-overrides Env="$ENV_NAME" \
+            --role-arn "$CFN_ROLE_ARN" --no-fail-on-empty-changeset
+
+      - name: Build and push image tagged with the commit SHA
+        run: |
+          out() { aws cloudformation describe-stacks --stack-name "$1" \
+            --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text; }
+          REPO=$(out "$BASE_STACK" RepoUri)
+          IMAGE="$REPO:$GITHUB_SHA"
+          if aws ecr describe-images --repository-name "${REPO#*/}" --image-ids imageTag="$GITHUB_SHA" >/dev/null 2>&1; then
+            echo "$IMAGE already in ECR (re-run of the same commit), not rebuilding"
+          else
+            aws ecr get-login-password | docker login --username AWS --password-stdin "${REPO%%/*}"
+            docker build --platform linux/arm64 -t "$IMAGE" ./app
+            docker push "$IMAGE"
+          fi
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Package Lambda code and deploy app stack with the new image
+        run: |
+          BUCKET=$(aws cloudformation describe-stacks --stack-name "$BASE_STACK" \
+            --query "Stacks[0].Outputs[?OutputKey=='ArtifactsBucketName'].OutputValue" --output text)
+          mkdir -p build
+          aws cloudformation package --template-file infra/app.yaml --s3-bucket "$BUCKET" \
+            --output-template-file build/app.yaml
+          aws cloudformation deploy --stack-name "$APP_STACK" --template-file build/app.yaml \
+            --parameter-overrides Env="$ENV_NAME" ImageUri="$IMAGE" \
+            --capabilities CAPABILITY_IAM \
+            --role-arn "$CFN_ROLE_ARN" --no-fail-on-empty-changeset
+
+      - name: Evidence - task definition revision now running
+        run: |
+          out() { aws cloudformation describe-stacks --stack-name "$APP_STACK" \
+            --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+          TD=$(aws ecs describe-services --cluster "$(out ClusterName)" --services "$(out ServiceName)" \
+            --query "services[0].taskDefinition" --output text)
+          IMG=$(aws ecs describe-task-definition --task-definition "$TD" \
+            --query "taskDefinition.containerDefinitions[0].image" --output text)
+          echo "Task definition: $TD"
+          echo "Image:           $IMG"
+          echo "Commit:          $GITHUB_SHA"
+          [ "${IMG##*:}" = "$GITHUB_SHA" ] || { echo "Image tag does not match the commit"; exit 1; }
+          {
+            echo "### Deployed $GITHUB_SHA"
+            echo "- Task definition: \`$TD\`"
+            echo "- Image: \`$IMG\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test through the ALB
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name "$APP_STACK" \
+            --query "Stacks[0].Outputs[?OutputKey=='AlbUrl'].OutputValue" --output text)
+          curl -fsS --retry 5 --retry-delay 5 --retry-all-errors "$URL/health"; echo "  <- /health"
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$URL/orders" \
+            -d "{\"orderId\":\"ci-${GITHUB_SHA:0:7}\",\"total\":1}")
+          echo "POST /orders -> $CODE"
+          [ "$CODE" = "202" ]
+          echo "- Smoke test: /health ok, POST /orders $CODE ($URL)" >> "$GITHUB_STEP_SUMMARY"

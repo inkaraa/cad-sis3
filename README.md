@@ -44,6 +44,28 @@ curl -X POST "$URL/orders" -d '{"orderId":"o-1","total":100}'
 - Same `orderId` twice → second one logged as `DUPLICATE skipped`, table unchanged
 - `{"orderId":"poison-1"}` → fails 5 times (~25 min) → lands in the DLQ → alarm goes to `ALARM`
 
+## CI/CD (Practice 7) — every push to `main` deploys `dev`
+
+`.github/workflows/deploy.yml`: **test** (unit tests, Lambda syntax check, cfn-lint — no AWS access) →
+**deploy** (OIDC → temporary credentials → base stack → image `REPO:<commit SHA>` → app stack →
+check the new task definition uses that SHA → smoke test through the ALB).
+Pull requests run only the tests. No AWS access keys are stored in GitHub.
+
+One-time setup (from a laptop, once per account):
+
+```bash
+# 1. subject prefix of this repo (new repos use the immutable format repo:OWNER@ID/REPO@ID)
+curl -s https://api.github.com/repos/inkaraa/cad-sis3 | python3 -c \
+  "import json,sys;d=json.load(sys.stdin);print(f\"repo:{d['owner']['login']}@{d['owner']['id']}/{d['name']}@{d['id']}\")"
+# 2. OIDC provider + deploy role + CloudFormation service role
+aws cloudformation deploy --stack-name sis3-github-oidc --template-file infra/github-oidc.yaml \
+  --parameter-overrides SubjectPrefix="<output of step 1>" --capabilities CAPABILITY_NAMED_IAM
+# 3. put the DeployRoleArn and CfnRoleArn outputs into env: in .github/workflows/deploy.yml
+#    (role ARNs are not secrets - without this repo's OIDC token they are useless)
+```
+
+Delete order: `./destroy.sh dev` **before** deleting `sis3-github-oidc` (the app stacks use its CloudFormation role).
+
 ## Tear down
 
 ```bash
