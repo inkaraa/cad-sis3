@@ -201,7 +201,7 @@ Resources:
               Protocol: tcp
           Environment:
             - Name: GREETING
-              Value: !Sub "Hello from SIS 3 (${Env})"
+              Value: !Sub "Hello from SIS 3 (${Env}) - deployed by CI"
             - Name: TOPIC_ARN
               Value: !Ref OrdersTopic
             - Name: AWS_REGION
