@@ -7,3 +7,8 @@ build/
 consumer/*
 !consumer/lambda_function.py
 !consumer/requirements.txt
+
+# SIS 2
+sis2/build/
+__pycache__/
+.pytest_cache/
