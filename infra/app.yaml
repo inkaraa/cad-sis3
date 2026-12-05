@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: SIS 3 app - orders API on ECS Fargate behind an ALB, SNS -> SQS (+DLQ) -> idempotent Lambda
+Description: SIS 3/4 app - orders API on ECS Fargate behind an ALB, SNS -> SQS (+DLQ) -> idempotent Lambda, with JSON logs, EMF metrics, X-Ray, alarms and a dashboard
 
 Parameters:
   Env:
@@ -15,9 +15,14 @@ Parameters:
     Default: 2
     MinValue: 1
     MaxValue: 4
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: SIS 4 - e-mail that receives alarm notifications (empty = no subscription)
 
 Conditions:
   IsProd: !Equals [!Ref Env, prod]
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
 
 Resources:
   # ================= Network =================
@@ -170,6 +175,9 @@ Resources:
           - Effect: Allow
             Principal: { Service: ecs-tasks.amazonaws.com }
             Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # SIS 4: X-Ray daemon в той же задаче отправляет трассы (PutTraceSegments, PutTelemetryRecords)
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess
       Policies:
         - PolicyName: publish-orders
           PolicyDocument:
@@ -207,12 +215,33 @@ Resources:
               Value: !Ref OrdersTopic
             - Name: AWS_REGION
               Value: !Ref AWS::Region
+            - Name: APP_ENV
+              Value: !Ref Env
+            - Name: AWS_XRAY_DAEMON_ADDRESS     # SIS 4: адрес sidecar-контейнера X-Ray
+              Value: 127.0.0.1:2000
+            - Name: FAULT_INJECTION             # SIS 4: {"simulate":"error"} -> 500, только не в prod
+              Value: !If [IsProd, disabled, enabled]
           LogConfiguration:
             LogDriver: awslogs
             Options:
               awslogs-group: !Ref ApiLogGroup
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: api
+        # SIS 4: X-Ray daemon как sidecar - принимает сегменты по UDP 2000 и отправляет в X-Ray
+        - Name: xray-daemon
+          Image: public.ecr.aws/xray/aws-xray-daemon:latest
+          Essential: false
+          Cpu: 32
+          MemoryReservation: 64
+          PortMappings:
+            - ContainerPort: 2000
+              Protocol: udp
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ApiLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: xray
 
   ApiService:
     Type: AWS::ECS::Service
@@ -223,6 +252,8 @@ Resources:
       DesiredCount: !Ref DesiredCount
       TaskDefinition: !Ref ApiTaskDef
       HealthCheckGracePeriodSeconds: 30
+      EnableECSManagedTags: true        # SIS 4: теги стека попадают на задачи -> стоимость по окружениям
+      PropagateTags: SERVICE
       DeploymentConfiguration:
         MinimumHealthyPercent: 100
         MaximumPercent: 200
@@ -244,6 +275,8 @@ Resources:
   # Доменное событие OrderPlaced публикуется сюда
   OrdersTopic:
     Type: AWS::SNS::Topic
+    Properties:
+      TracingConfig: Active             # SIS 4: SNS передаёт трассу X-Ray дальше в SQS
 
   # Сюда попадают сообщения, которые не обработались 5 раз
   OrdersDLQ:
@@ -317,6 +350,7 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AWSXrayWriteOnlyAccess   # SIS 4: трассы Lambda
       Policies:
         - PolicyName: consume-orders
           PolicyDocument:
@@ -342,11 +376,17 @@ Resources:
       Timeout: 30
       MemorySize: 128
       Role: !GetAtt ConsumerRole.Arn
+      TracingConfig:
+        Mode: Active                    # SIS 4: X-Ray, связывается с трассой из SQS
       LoggingConfig:
         LogGroup: !Ref ConsumerLogGroup
+        LogFormat: JSON                 # SIS 4: structured logs
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
       Environment:
         Variables:
           TABLE: !Ref ProcessedTable
+          APP_ENV: !Ref Env
 
   # Триггер: Lambda читает очередь пачками, сбойные сообщения возвращаются по одному
   ConsumerTrigger:
@@ -377,6 +417,192 @@ Resources:
       Threshold: 0
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  # ================= SIS 4: alerting =================
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: !Sub "sis3-${Env} alerts"
+
+  AlertsEmail:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # Аларм на симптом: доля ответов 5xx через ALB > 5 % в 2 из 3 минут
+  Api5xxRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "sis3-${Env}-api-5xx-rate"
+      AlarmDescription: !Sub >-
+        [${Env}] More than 5% of requests through the ALB returned 5xx in 2 of 3 minutes.
+        Runbook: open dashboard sis3-${Env}-orders, run the saved query "sis3-${Env} errors by type",
+        then "sis3-${Env} one order end-to-end" with the correlationId of a failed request.
+      Metrics:
+        - Id: t5xx
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: HTTPCode_Target_5XX_Count
+              Dimensions:
+                - { Name: LoadBalancer, Value: !GetAtt Alb.LoadBalancerFullName }
+            Period: 60
+            Stat: Sum
+        - Id: e5xx
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: HTTPCode_ELB_5XX_Count
+              Dimensions:
+                - { Name: LoadBalancer, Value: !GetAtt Alb.LoadBalancerFullName }
+            Period: 60
+            Stat: Sum
+        - Id: requests
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: RequestCount
+              Dimensions:
+                - { Name: LoadBalancer, Value: !GetAtt Alb.LoadBalancerFullName }
+            Period: 60
+            Stat: Sum
+        - Id: rate
+          Label: 5xx rate (%)
+          Expression: "IF(requests > 0, 100 * (FILL(t5xx, 0) + FILL(e5xx, 0)) / requests, 0)"
+          ReturnData: true
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 5
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  # Аларм на застрявшую обработку: самое старое сообщение ждёт в очереди дольше 5 минут
+  QueueAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "sis3-${Env}-queue-backlog"
+      AlarmDescription: !Sub "[${Env}] Oldest message in the orders queue is older than 5 minutes - the consumer is stuck or too slow"
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt OrdersQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 300
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  # ================= SIS 4: saved Logs Insights queries =================
+  ErrorsByTypeQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub "sis3-${Env} errors by type"
+      LogGroupNames: [!Ref ApiLogGroup, !Ref ConsumerLogGroup]
+      QueryString: |
+        fields @timestamp, @log, level, message, failureType
+        | filter level in ["ERROR", "WARN", "WARNING"]
+        | stats count(*) as n by failureType, message, @log
+        | sort n desc
+        | limit 20
+
+  OneOrderQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub "sis3-${Env} one order end-to-end"
+      LogGroupNames: [!Ref ApiLogGroup, !Ref ConsumerLogGroup]
+      QueryString: |
+        fields @timestamp, @log, level, message, orderId, status, endToEndMs, failureType
+        | filter correlationId = "PASTE-CORRELATION-ID"
+        | sort @timestamp asc
+
+  ApiLatencyQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub "sis3-${Env} API p95 latency"
+      LogGroupNames: [!Ref ApiLogGroup]
+      QueryString: |
+        filter message = "request" and path = "/orders"
+        | stats count(*) as requests, pct(durationMs, 95) as p95_ms, avg(durationMs) as avg_ms by bin(5m)
+        | sort @timestamp desc
+
+  # ================= SIS 4: dashboard - 4 golden signals + alarms =================
+  OrdersDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "sis3-${Env}-orders"
+      DashboardBody: !Sub
+        - |
+          {
+            "start": "-PT3H",
+            "widgets": [
+              {"type": "alarm", "x": 0, "y": 0, "width": 24, "height": 3,
+               "properties": {"title": "Alarms", "alarms": ["${Alarm5xx}", "${AlarmDlq}", "${AlarmAge}"]}},
+              {"type": "metric", "x": 0, "y": 3, "width": 12, "height": 6,
+               "properties": {"title": "Traffic - requests and orders per minute", "region": "${AWS::Region}",
+                 "view": "timeSeries", "stat": "Sum", "period": 60,
+                 "metrics": [
+                   ["AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${AlbName}", {"label": "ALB requests"}],
+                   ["CourseProject/Orders", "OrdersProcessed", "Env", "${Env}", {"label": "Orders processed (custom, EMF)"}],
+                   ["AWS/Lambda", "Invocations", "FunctionName", "${ConsumerFunction}", {"label": "Consumer invocations"}]
+                 ]}},
+              {"type": "metric", "x": 12, "y": 3, "width": 12, "height": 6,
+               "properties": {"title": "Errors - 5xx, failed orders, DLQ", "region": "${AWS::Region}",
+                 "view": "timeSeries", "period": 60,
+                 "metrics": [
+                   ["AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", "${AlbName}", {"stat": "Sum", "label": "API 5xx (target)"}],
+                   ["AWS/ApplicationELB", "HTTPCode_ELB_5XX_Count", "LoadBalancer", "${AlbName}", {"stat": "Sum", "label": "ALB 5xx"}],
+                   ["AWS/ApplicationELB", "HTTPCode_Target_4XX_Count", "LoadBalancer", "${AlbName}", {"stat": "Sum", "label": "API 4xx"}],
+                   ["CourseProject/Orders", "OrdersFailed", "Env", "${Env}", {"stat": "Sum", "label": "Orders failed (custom)"}],
+                   ["CourseProject/Orders", "OrdersDuplicate", "Env", "${Env}", {"stat": "Sum", "label": "Duplicates skipped (custom)"}],
+                   ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${DlqName}", {"stat": "Maximum", "label": "Messages in DLQ"}]
+                 ]}},
+              {"type": "metric", "x": 0, "y": 9, "width": 12, "height": 6,
+               "properties": {"title": "Latency - API p50/p95/p99 and end-to-end p95 (ms)", "region": "${AWS::Region}",
+                 "view": "timeSeries", "period": 60,
+                 "metrics": [
+                   [{"expression": "m1 * 1000", "label": "API p50", "id": "e1"}],
+                   [{"expression": "m2 * 1000", "label": "API p95", "id": "e2"}],
+                   [{"expression": "m3 * 1000", "label": "API p99", "id": "e3"}],
+                   ["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${AlbName}", {"stat": "p50", "id": "m1", "visible": false}],
+                   ["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${AlbName}", {"stat": "p95", "id": "m2", "visible": false}],
+                   ["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${AlbName}", {"stat": "p99", "id": "m3", "visible": false}],
+                   ["CourseProject/Orders", "OrderLatencyMs", "Env", "${Env}", {"stat": "p95", "label": "End-to-end p95: accepted -> saved (custom)"}]
+                 ]}},
+              {"type": "metric", "x": 12, "y": 9, "width": 12, "height": 6,
+               "properties": {"title": "Saturation - ECS CPU/memory, queue age, Lambda concurrency", "region": "${AWS::Region}",
+                 "view": "timeSeries", "period": 60,
+                 "metrics": [
+                   ["AWS/ECS", "CPUUtilization", "ClusterName", "${Cluster}", "ServiceName", "${ServiceName}", {"stat": "Average", "label": "ECS CPU %"}],
+                   ["AWS/ECS", "MemoryUtilization", "ClusterName", "${Cluster}", "ServiceName", "${ServiceName}", {"stat": "Average", "label": "ECS memory %"}],
+                   ["AWS/SQS", "ApproximateAgeOfOldestMessage", "QueueName", "${QueueName}", {"stat": "Maximum", "label": "Oldest message age (s)", "yAxis": "right"}],
+                   ["AWS/Lambda", "ConcurrentExecutions", "FunctionName", "${ConsumerFunction}", {"stat": "Maximum", "label": "Consumer concurrency (max)", "yAxis": "right"}]
+                 ]}},
+              {"type": "log", "x": 0, "y": 15, "width": 24, "height": 6,
+               "properties": {"title": "Latest errors and warnings (Logs Insights)", "region": "${AWS::Region}", "view": "table",
+                 "query": "SOURCE '${ApiLogGroup}' | SOURCE '${ConsumerLogGroup}' | fields @timestamp, level, message, failureType, orderId, correlationId | filter level in [\"ERROR\", \"WARN\", \"WARNING\"] | sort @timestamp desc | limit 20"}}
+            ]
+          }
+        - AlbName: !GetAtt Alb.LoadBalancerFullName
+          DlqName: !GetAtt OrdersDLQ.QueueName
+          QueueName: !GetAtt OrdersQueue.QueueName
+          ServiceName: !GetAtt ApiService.Name
+          Alarm5xx: !GetAtt Api5xxRateAlarm.Arn
+          AlarmDlq: !GetAtt DlqAlarm.Arn
+          AlarmAge: !GetAtt QueueAgeAlarm.Arn
 
 Outputs:
   AlbUrl:
@@ -393,3 +619,9 @@ Outputs:
     Value: !Ref OrdersDLQ
   TableName:
     Value: !Ref ProcessedTable
+  DashboardUrl:
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/sis3-${Env}-orders"
+  ApiLogGroupName:
+    Value: !Ref ApiLogGroup
+  ConsumerLogGroupName:
+    Value: !Ref ConsumerLogGroup

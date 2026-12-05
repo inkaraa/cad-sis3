@@ -66,6 +66,21 @@ aws cloudformation deploy --stack-name sis3-github-oidc --template-file infra/gi
 
 Delete order: `./destroy.sh dev` **before** deleting `sis3-github-oidc` (the app stacks use its CloudFormation role).
 
+## Observability (SIS 4)
+
+| Signal | Where |
+|---|---|
+| Structured logs | API (`app/server.js`): one JSON line per request with `correlationId`, `status`, `durationMs`, `failureType`. Consumer (`consumer/lambda_function.py`): Lambda `LogFormat: JSON`. Request bodies, headers and full events are never logged. |
+| Correlation | `X-Correlation-Id` header → SNS message attribute → SQS → consumer logs and DynamoDB item |
+| Custom metrics (EMF) | Namespace `CourseProject/Orders`, one dimension `Env`: `OrdersProcessed`, `OrdersDuplicate`, `OrdersFailed`, `OrderLatencyMs` (accepted → saved) |
+| Tracing (X-Ray) | ALB trace header → API segment (X-Ray SDK + daemon sidecar) → SNS (active tracing) → SQS → Lambda (active tracing, boto3 patched) → DynamoDB |
+| Alarms → SNS e-mail | `sis3-<env>-api-5xx-rate` (5xx > 5 % in 2 of 3 min), DLQ not empty, `sis3-<env>-queue-backlog` (oldest message > 5 min) |
+| Dashboard | `sis3-<env>-orders`: alarms, traffic, errors, latency, saturation, latest errors (defined in `infra/app.yaml`) |
+| Saved queries | `sis3-<env> errors by type`, `sis3-<env> one order end-to-end`, `sis3-<env> API p95 latency` |
+| Cost tags | Every stack is tagged `Project`, `Environment`, `Owner` |
+
+Traffic for tests: `./sis4/test.sh <ALB_URL> happy|dup|bad|poison|fail|recover`.
+
 ## Tear down
 
 ```bash

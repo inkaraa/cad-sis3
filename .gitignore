@@ -3,3 +3,7 @@ node_modules/
 *.csv
 .DS_Store
 build/
+# SIS 4: X-Ray library is installed into consumer/ by the pipeline, never committed
+consumer/*
+!consumer/lambda_function.py
+!consumer/requirements.txt

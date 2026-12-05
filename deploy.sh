@@ -28,8 +28,9 @@ else
 fi
 
 echo "==> 2/5 Base stack $BASE_STACK (ECR repository + artifacts bucket)"
+TAGS="Project=cad-sis3 Environment=$ENV Owner=aman-inkara"
 aws cloudformation deploy --stack-name "$BASE_STACK" --template-file infra/base.yaml \
-  --parameter-overrides Env="$ENV" --no-fail-on-empty-changeset
+  --parameter-overrides Env="$ENV" --tags $TAGS --no-fail-on-empty-changeset
 REPO=$(out "$BASE_STACK" RepoUri)
 BUCKET=$(out "$BASE_STACK" ArtifactsBucketName)
 
@@ -51,10 +52,12 @@ fi
 
 echo "==> 4/5 Package Lambda code and deploy $APP_STACK"
 mkdir -p build
+pip install --quiet --no-deps -r consumer/requirements.txt -t consumer/ \
+  --platform manylinux2014_aarch64 --implementation cp --python-version 3.13 --only-binary=:all:
 aws cloudformation package --template-file infra/app.yaml --s3-bucket "$BUCKET" \
   --output-template-file "build/app.$ENV.yaml"
 aws cloudformation deploy --stack-name "$APP_STACK" --template-file "build/app.$ENV.yaml" \
-  --parameter-overrides Env="$ENV" ImageUri="$IMAGE" \
+  --parameter-overrides Env="$ENV" ImageUri="$IMAGE" AlertEmail="${ALERT_EMAIL:-}" --tags $TAGS \
   --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset
 
 echo "==> 5/5 Done"

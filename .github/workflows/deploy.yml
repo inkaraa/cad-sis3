@@ -24,6 +24,9 @@ env:
   # Роли создаёт infra/github-oidc.yaml (стек sis3-github-oidc).
   DEPLOY_ROLE_ARN: arn:aws:iam::117407498771:role/gha-deploy-sis3-dev
   CFN_ROLE_ARN: arn:aws:iam::117407498771:role/cfn-exec-sis3-dev
+  # SIS 4: куда приходят письма алармов, и теги для подсчёта стоимости по окружениям
+  ALERT_EMAIL: i_aman@kbtu.kz
+  STACK_TAGS: Project=cad-sis3 Environment=dev Owner=aman-inkara
   ENV_NAME: dev
   BASE_STACK: sis3-dev-base
   APP_STACK: sis3-dev-app
@@ -91,7 +94,7 @@ jobs:
       - name: Deploy base stack (ECR repository + artifacts bucket)
         run: |
           aws cloudformation deploy --stack-name "$BASE_STACK" --template-file infra/base.yaml \
-            --parameter-overrides Env="$ENV_NAME" \
+            --parameter-overrides Env="$ENV_NAME" --tags $STACK_TAGS \
             --role-arn "$CFN_ROLE_ARN" --no-fail-on-empty-changeset
 
       - name: Build and push image tagged with the commit SHA
@@ -111,13 +114,17 @@ jobs:
 
       - name: Package Lambda code and deploy app stack with the new image
         run: |
+          # SIS 4: библиотека X-Ray для Lambda (ARM64, Python 3.13) кладётся рядом с кодом
+          pip install --quiet --no-deps -r consumer/requirements.txt -t consumer/ \
+            --platform manylinux2014_aarch64 --implementation cp --python-version 3.13 --only-binary=:all:
           BUCKET=$(aws cloudformation describe-stacks --stack-name "$BASE_STACK" \
             --query "Stacks[0].Outputs[?OutputKey=='ArtifactsBucketName'].OutputValue" --output text)
           mkdir -p build
           aws cloudformation package --template-file infra/app.yaml --s3-bucket "$BUCKET" \
             --output-template-file build/app.yaml
           aws cloudformation deploy --stack-name "$APP_STACK" --template-file build/app.yaml \
-            --parameter-overrides Env="$ENV_NAME" ImageUri="$IMAGE" \
+            --parameter-overrides Env="$ENV_NAME" ImageUri="$IMAGE" AlertEmail="$ALERT_EMAIL" \
+            --tags $STACK_TAGS \
             --capabilities CAPABILITY_IAM \
             --role-arn "$CFN_ROLE_ARN" --no-fail-on-empty-changeset
 
@@ -145,7 +152,8 @@ jobs:
             --query "Stacks[0].Outputs[?OutputKey=='AlbUrl'].OutputValue" --output text)
           curl -fsS --retry 5 --retry-delay 5 --retry-all-errors "$URL/health"; echo "  <- /health"
           CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$URL/orders" \
+            -H "X-Correlation-Id: ci-${GITHUB_SHA:0:12}" \
             -d "{\"orderId\":\"ci-${GITHUB_SHA:0:7}\",\"total\":1}")
           echo "POST /orders -> $CODE"
           [ "$CODE" = "202" ]
-          echo "- Smoke test: /health ok, POST /orders $CODE ($URL)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Smoke test: /health ok, POST /orders $CODE ($URL), correlationId ci-${GITHUB_SHA:0:12}" >> "$GITHUB_STEP_SUMMARY"

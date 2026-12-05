@@ -113,6 +113,8 @@ Resources:
                   - cloudformation:DeleteChangeSet
                   - cloudformation:DescribeStacks
                   - cloudformation:DescribeStackEvents
+                  - cloudformation:TagResource       # SIS 4: теги Project/Environment/Owner на стеки
+                  - cloudformation:UntagResource
                 Resource:
                   - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/sis3-${Env}-base/*"
                   - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/sis3-${Env}-app/*"
